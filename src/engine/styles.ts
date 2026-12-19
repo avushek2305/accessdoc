@@ -16,6 +16,7 @@ const MAX_CHAIN = 20;
 
 export class StyleSheet {
   readonly byId = new Map<string, StyleInfo>();
+  private readonly elements = new Map<string, Element>();
   readonly defaultParaId: string | null = null;
   readonly defaultRPr: Element | null = null;
   private readonly numIds = new Set<string>();
@@ -35,7 +36,10 @@ export class StyleSheet {
           rPr: kid(s, "w", "rPr"),
           isDefault: isOn2(wAttr(s, "default")),
         };
-        if (!this.byId.has(id)) this.byId.set(id, info);
+        if (!this.byId.has(id)) {
+          this.byId.set(id, info);
+          this.elements.set(id, s);
+        }
         if (info.isDefault && info.type === "paragraph" && !this.defaultParaId) this.defaultParaId = id;
       }
       if (!this.defaultParaId) {
@@ -163,6 +167,10 @@ export class StyleSheet {
       if (v) return v;
     }
     return "";
+  }
+
+  styleElement(id: string): Element | null {
+    return this.elements.get(id) ?? null;
   }
 
   findParagraphStyleByName(name: string): StyleInfo | null {

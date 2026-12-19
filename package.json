@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --import tsx --test tests/*.test.mjs"
+    "test": "node --import tsx --import ./tests/setup.mjs --test \"tests/**/*.test.mjs\"",
+    "fixtures": "python3 tests/make_fixtures.py",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "jszip": "^3.10.2",

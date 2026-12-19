@@ -428,14 +428,16 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
     const before = prevText(p);
     return before ? `${label} ${p.index} (after "${snippet(before.text, 40)}")` : `${label} ${p.index}`;
   };
-  const wherePart = (part: ContentPart, node: Node, extra = ""): string | undefined => {
+  const wherePart = (part: ContentPart, node: Node, label = ""): string | undefined => {
     if (part.kind === "body") {
       const p = paraFor(node);
-      if (!p) return undefined;
-      return extra ? `Paragraph ${p.index}: ${extra}` : whereP(p);
+      if (!p) return label || undefined;
+      const t = snippet(p.text);
+      if (!label) return whereP(p);
+      return t ? `Paragraph ${p.index}: ${label} in "${t}"` : `Paragraph ${p.index}: ${label}`;
     }
-    const label = part.kind === "header" ? "Header" : "Footer";
-    return extra ? `${label}: ${extra}` : label;
+    const where = part.kind === "header" ? "Header" : "Footer";
+    return label ? `${where}: ${label}` : where;
   };
 
   // ----- formatting signature for heading detection -----
@@ -562,7 +564,11 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
               detail: hasTextBox
                 ? "Screen readers often skip text boxes or read them at the wrong moment. Move the text into the main body, or set the box to 'In Line with Text'."
                 : "Objects that float over the page can be read out of order. Right-click it, choose Wrap Text > In Line with Text.",
-              where: wherePart(part, el, docPr?.getAttribute("name") ? `"${docPr.getAttribute("name")}"` : ""),
+              where: wherePart(
+                part,
+                el,
+                `${hasTextBox ? "text box" : kind === "shape" ? "shape" : "picture"} "${docPr?.getAttribute("name") || "unnamed"}"`,
+              ),
               fix: "manual",
             },
             paraFor(el)?.index ?? 0,
@@ -626,7 +632,7 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
               detail: box
                 ? "Screen readers often skip text boxes or read them at the wrong moment. Move the text into the main body."
                 : "Objects that float over the page can be read out of order. Set it to 'In Line with Text' or remove it.",
-              where: wherePart(part, el),
+              where: wherePart(part, el, box ? "text box" : "shape"),
               fix: "manual",
             },
             paraFor(el)?.index ?? 0,
@@ -846,6 +852,7 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
   type Group = { hits: ContrastHit[]; paras: Set<Para>; first: Para; ratio: number };
   const contrastGroups = new Map<string, Group>();
   const smallGroups = new Map<number, { count: number; first: Para; paras: Set<Para> }>();
+  const pageBg = parseHex(wAttr(kid(pkg.main.documentElement, "w", "background"), "color"));
   for (const p of paras) {
     for (const r of p.runs) {
       const text = runText(r);
@@ -856,9 +863,18 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
       const colorEl = sheet.runProp(r, p.styleId, "color");
       const fg = parseHex(wAttr(colorEl, "val"));
       if (fg) {
-        const bg = background(sheet, r, p);
         const required = size >= 18 || (size >= 14 && bold) ? 3 : 4.5;
-        const ratio = contrastRatio(fg, bg);
+        // When the background isn't certain (e.g. shading from a table style), only flag
+        // text that fails on every background it could be on, and judge it by the best one.
+        let bg = WHITE;
+        let ratio = 0;
+        for (const c of backgrounds(sheet, r, p, pageBg)) {
+          const cr = contrastRatio(fg, c);
+          if (cr > ratio) {
+            ratio = cr;
+            bg = c;
+          }
+        }
         if (ratio < required) {
           const key = `${describe(fg)}|${describe(bg)}|${required}`;
           const g = contrastGroups.get(key) ?? { hits: [], paras: new Set<Para>(), first: p, ratio };
@@ -1050,22 +1066,41 @@ function shadingColor(shd: Element | null): RGB | null {
   return fill;
 }
 
-/** What the text sits on: highlight > run shading > paragraph shading > cell/table shading > white page. */
-function background(sheet: StyleSheet, r: Element, p: Para): RGB {
-  const hl = wAttr(sheet.runProp(r, p.styleId, "highlight"), "val");
-  if (hl && HIGHLIGHT[hl]) return parseHex(HIGHLIGHT[hl])!;
-  const runShd = shadingColor(sheet.runProp(r, p.styleId, "shd"));
-  if (runShd) return runShd;
-  const paraShd = shadingColor(sheet.paraProp(p.el, p.styleId, "shd"));
-  if (paraShd) return paraShd;
-  if (p.tc) {
-    const cell = shadingColor(wPath(p.tc, "tcPr", "shd"));
-    if (cell) return cell;
-    const tbl = ancestor(p.tc, "w", "tbl");
-    const t = shadingColor(wPath(tbl, "tblPr", "shd"));
-    if (t) return t;
+/** Shading colours a table style can give its cells (whole table and conditional parts). */
+function tableStyleShadings(sheet: StyleSheet, tbl: Element | null): RGB[] {
+  const id = wAttr(wPath(tbl, "tblPr", "tblStyle"), "val");
+  const out: RGB[] = [];
+  for (const s of sheet.chain(id)) {
+    const el = sheet.styleElement(s.id);
+    if (!el) continue;
+    for (const shd of findAll(el, "w", "shd")) {
+      const c = shadingColor(shd);
+      if (c) out.push(c);
+    }
   }
-  return WHITE;
+  return out;
+}
+
+/**
+ * What the text may sit on. Certain layers first: highlight > run shading > paragraph
+ * shading > direct cell/table shading. Otherwise the page (white, or the page colour)
+ * plus any shading the table style could apply.
+ */
+function backgrounds(sheet: StyleSheet, r: Element, p: Para, pageBg: RGB | null): RGB[] {
+  const hl = wAttr(sheet.runProp(r, p.styleId, "highlight"), "val");
+  if (hl && HIGHLIGHT[hl]) return [parseHex(HIGHLIGHT[hl])!];
+  const runShd = shadingColor(sheet.runProp(r, p.styleId, "shd"));
+  if (runShd) return [runShd];
+  const paraShd = shadingColor(sheet.paraProp(p.el, p.styleId, "shd"));
+  if (paraShd) return [paraShd];
+  const base = pageBg ? [pageBg, WHITE] : [WHITE];
+  if (!p.tc) return base;
+  const cell = shadingColor(wPath(p.tc, "tcPr", "shd"));
+  if (cell) return [cell];
+  const tbl = ancestor(p.tc, "w", "tbl");
+  const direct = shadingColor(wPath(tbl, "tblPr", "shd"));
+  if (direct) return [direct];
+  return [...base, ...tableStyleShadings(sheet, tbl)];
 }
 
 /** A blank paragraph that can be deleted without losing anything. */
