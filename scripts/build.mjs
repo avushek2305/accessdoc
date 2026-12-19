@@ -2,7 +2,7 @@
 // BASE_PATH: "/" for a custom domain, "/accessdoc/" for GitHub Pages project URL.
 // SITE_URL: absolute origin + base, used for canonical links and the sitemap.
 import { build } from "esbuild";
-import { mkdir, rm, writeFile, copyFile, readFile } from "node:fs/promises";
+import { mkdir, rm, writeFile, copyFile, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pages, layout } from "./pages.mjs";
 
@@ -39,6 +39,10 @@ await writeFile(join(OUT, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?
 await writeFile(join(OUT, "robots.txt"), `User-agent: *\nAllow: /\n\nSitemap: ${SITE}/sitemap.xml\n`);
 await writeFile(join(OUT, ".nojekyll"), "");
 if (process.env.CNAME) await writeFile(join(OUT, "CNAME"), process.env.CNAME + "\n");
+// Static files from public/ (search engine verification files etc.), copied as-is.
+for (const f of await readdir("public")) {
+  if ((await stat(join("public", f))).isFile()) await copyFile(join("public", f), join(OUT, f));
+}
 // Favicon (inline SVG file).
 await writeFile(join(OUT, "favicon.svg"), (await readFile("scripts/logo.svg", "utf8")));
 console.log(`Built ${pages.length} pages into ${OUT}/ (base ${BASE})`);
