@@ -20,10 +20,17 @@ export const openDocx: OpenDocx = async (data: ArrayBuffer, fileName: string): P
     report,
     async applyFixes(plan: FixPlan): Promise<FixResult> {
       const pkg = await loadPackage(original);
-      const analysis = await analyze(pkg, fileName);
-      const changes = await applyPlan(pkg, analysis, plan ?? {});
-      const bytes = pkg.dirty.size ? await savePackage(pkg) : original;
-      const after = (await analyze(await loadPackage(bytes), fileName)).report;
+      const changes = await applyPlan(pkg, await analyze(pkg, fileName), plan ?? {});
+      let bytes = pkg.dirty.size ? await savePackage(pkg) : original;
+      let after = (await analyze(await loadPackage(bytes), fileName)).report;
+      // Heading changes can alter text size (and so the contrast needed); if contrast
+      // fixing was asked for and something still fails, run one more contrast pass.
+      if (plan?.contrast && after.issues.some((i) => i.rule === "contrast")) {
+        const again = await loadPackage(bytes);
+        changes.push(...(await applyPlan(again, await analyze(again, fileName), { contrast: true })));
+        bytes = await savePackage(again);
+        after = (await analyze(await loadPackage(bytes), fileName)).report;
+      }
       return {
         blob: new Blob([bytes as BlobPart], { type: DOCX_MIME }),
         before: report,

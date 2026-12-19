@@ -135,9 +135,13 @@ export async function applyPlan(pkg: Pkg, a: Analysis, plan: FixPlan): Promise<s
     for (const [id, raw] of Object.entries(plan.links)) {
       const ref = a.refs.links.get(id);
       const text = clean(raw ?? "");
-      if (!ref || !text || !ref.textRuns.length) continue;
-      if (clean(ref.textRuns.map(runText).join("")) === text) continue;
-      replaceRunText(ref.textRuns, text);
+      if (!ref || !text) continue;
+      if (ref.textRuns.length) {
+        if (clean(ref.textRuns.map(runText).join("")) === text) continue;
+        replaceRunText(ref.textRuns, text);
+      } else if (ref.container) {
+        ref.container.appendChild(textRun(ref.container.ownerDocument!, text, null)); // link had no text at all
+      } else continue;
       touch(ref.part.path);
       n++;
     }
@@ -284,17 +288,19 @@ function markDecorative(docPr: Element): void {
 
 const TEXT_CHILDREN = new Set(["t", "tab", "ptab", "br", "cr", "noBreakHyphen", "softHyphen"]);
 
-function replaceRunText(runs: Element[], text: string): void {
-  const first = runs[0];
-  const doc = first.ownerDocument!;
+function textRun(doc: Document, text: string, rPr: Element | null): Element {
   const run = createW(doc, "r");
-  const rPr = kid(first, "w", "rPr");
   if (rPr) run.appendChild(rPr.cloneNode(true));
   const t = createW(doc, "t");
   if (/^\s|\s$/.test(text)) t.setAttributeNS(NS.xml, "xml:space", "preserve");
   setText(t, text);
   run.appendChild(t);
-  first.parentNode!.insertBefore(run, first);
+  return run;
+}
+
+function replaceRunText(runs: Element[], text: string): void {
+  const first = runs[0];
+  first.parentNode!.insertBefore(textRun(first.ownerDocument!, text, kid(first, "w", "rPr")), first);
   for (const r of runs) {
     const content = kids(r).filter((c) => !(c.namespaceURI === NS.w && (c.localName === "rPr" || c.localName === "lastRenderedPageBreak")));
     const onlyText = content.every((c) => c.namespaceURI === NS.w && TEXT_CHILDREN.has(c.localName!));

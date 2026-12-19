@@ -86,11 +86,12 @@ function pythonDocx(bytes) {
 }
 
 /** A tiny .docx built by hand, for focused cases. */
-async function buildDocx(bodyXml, { rels = "", styles = null } = {}) {
+async function buildDocx(bodyXml, { rels = "", styles = null, overrides = "", files = {} } = {}) {
   const zip = new JSZip();
+  for (const [path, content] of Object.entries(files)) zip.file(path, content);
   zip.file(
     "[Content_Types].xml",
-    `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${styles ? '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' : ""}</Types>`,
+    `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${styles ? '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' : ""}${overrides}</Types>`,
   );
   zip.file(
     "_rels/.rels",
@@ -234,11 +235,31 @@ describe("detection", () => {
     assert.match(text, /#777777 on a #D9D9D9/);
     assert.match(text, /black on a #000080/);
     assert.match(text, /#949494 on a white.*4\.5:1/);
-    assert.doesNotMatch(text, /3:1/, "18 pt text at 3.0:1 passes the large-text rule");
+    assert.doesNotMatch(text, /at least 3:1/, "18 pt text at 3.0:1 passes the large-text rule");
     assert.doesNotMatch(text, /white on/, "white text on a table-style header is not flagged");
     const res = await s.applyFixes({ contrast: true });
     assert.equal(rules(res.after, "contrast").length, 0);
     assert.ok(res.changes.some((c) => c.startsWith("Lightened")), "dark highlight -> lighter text");
+  });
+
+  test("heading candidates: deep headings kept, empty links fixable", async () => {
+    const styles =
+      [1, 2, 3, 4].map((n) => `<w:style w:type="paragraph" w:styleId="H${n}"><w:name w:val="heading ${n}"/><w:pPr><w:outlineLvl w:val="${n - 1}"/></w:pPr></w:style>`).join("") +
+      '<w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="en-US"/></w:rPr></w:rPrDefault></w:docDefaults>';
+    const body =
+      ["H1", "H2", "H3", "H4"].map((st, i) => para(`Level ${i + 1} heading`, "", `<w:pStyle w:val="${st}"/>`) + para("Body text.")).join("") +
+      '<w:p><w:hyperlink r:id="rIdX"/></w:p>';
+    const s = await openDocx(
+      await buildDocx(body, { styles, rels: '<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/rules" TargetMode="External"/>' }),
+      "deep.docx",
+    );
+    assert.deepEqual(s.report.headingCandidates.map((h) => h.currentLevel), [1, 2, 3], "a correct Heading 4 isn't offered for flattening");
+    assert.equal(rules(s.report, "heading-skip").length, 0);
+    assert.equal(s.report.links[0].text, "");
+    assert.ok(s.report.links[0].weak);
+    const res = await s.applyFixes({ links: { "link-1": s.report.links[0].suggestion } });
+    assert.equal(res.after.links[0].text, "Rules (example.org)");
+    assert.equal(rules(res.after, "link-text").length, 0);
   });
 
   test("typed lists: bullets and numbers, but not decimals", async () => {
@@ -274,6 +295,58 @@ describe("detection", () => {
     zip.file("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
     zip.file("xl/workbook.xml", "<workbook/>");
     await assert.rejects(openDocx(await zip.generateAsync({ type: "arraybuffer" }), "x.docx"), /isn't a Word document/);
+  });
+});
+
+describe("parts and browser behaviour", () => {
+  test("links and pictures in headers and footers are checked and fixed", async () => {
+    const header =
+      `<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="${W}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+      `<w:p><w:hyperlink r:id="rIdL"><w:r><w:t>www.example-school.org</w:t></w:r></w:hyperlink></w:p></w:hdr>`;
+    const buf = await buildDocx(para("Body text") + para("More body text"), {
+      rels:
+        '<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>',
+      overrides: '<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>',
+      files: {
+        "word/header1.xml": header,
+        "word/_rels/header1.xml.rels":
+          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://www.example-school.org/" TargetMode="External"/></Relationships>',
+      },
+    });
+    const s = await openDocx(buf, "header.docx");
+    const issue = rules(s.report, "link-text")[0];
+    assert.match(issue.where, /^Header: link "www\.example-school\.org"/);
+    assert.equal(s.report.links[0].suggestion, "example-school.org website");
+    const res = await s.applyFixes({ links: { "link-1": s.report.links[0].suggestion } });
+    assert.equal(rules(res.after, "link-text").length, 0);
+    const hdr = (await parseAllParts(await blobBytes(res.blob))).get("word/header1.xml");
+    assert.equal(elementsNS(hdr, "t")[0].textContent, "example-school.org website");
+  });
+
+  test("thumbnails are made in the browser only", async () => {
+    const hadWindow = "window" in globalThis;
+    const hadDocument = "document" in globalThis;
+    globalThis.window = globalThis.window ?? {};
+    globalThis.document = globalThis.document ?? {};
+    try {
+      const { report } = await open("messy");
+      assert.ok(report.images.every((i) => /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(i.thumbnail ?? "")));
+    } finally {
+      if (!hadWindow) delete globalThis.window;
+      if (!hadDocument) delete globalThis.document;
+    }
+    const { report } = await open("messy");
+    assert.ok(report.images.every((i) => i.thumbnail === undefined));
+  });
+
+  test("contrast stays fixed when a heading change makes text smaller", async () => {
+    // 14 pt bold only needs 3:1; as a Heading 2 (13 pt, not bold) it needs 4.5:1.
+    const body = para("Safety rules", '<w:b/><w:color w:val="949494"/><w:sz w:val="28"/>') + para("Wear goggles at all times during experiments.");
+    const s = await openDocx(await buildDocx(body), "shrink.docx");
+    assert.equal(rules(s.report, "contrast").length, 0);
+    const res = await s.applyFixes({ headings: { "h-1": 2 }, contrast: true });
+    assert.equal(res.after.stats.headings, 1);
+    assert.equal(rules(res.after, "contrast").length, 0);
   });
 });
 

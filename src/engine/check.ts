@@ -25,7 +25,8 @@ export interface Para {
 
 export interface LinkRef {
   part: ContentPart;
-  textRuns: Element[];    // runs holding the link's visible text
+  textRuns: Element[];        // runs holding the link's visible text
+  container: Element | null;  // w:hyperlink / w:fldSimple, used when the link has no text runs
 }
 
 export interface ContrastHit {
@@ -645,7 +646,7 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
 
   // ----- links (body, headers, footers) -----
   const links: LinkItem[] = [];
-  const addLink = (part: ContentPart, at: Element, url: string, runs: Element[], hasPicture: boolean) => {
+  const addLink = (part: ContentPart, at: Element, url: string, runs: Element[], hasPicture: boolean, container: Element | null) => {
     const text = clean(runs.map(runText).join(""));
     if (!text && hasPicture) return; // a linked picture: its alt text names the link
     const id = `link-${links.length + 1}`;
@@ -658,7 +659,7 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
       suggestion = fromSentence && !isWeakLinkText(fromSentence) && wordCount(fromSentence) >= 2 ? fromSentence : fromUrl;
     }
     links.push({ id, text, url, weak, suggestion });
-    refs.links.set(id, { part, textRuns: runs });
+    refs.links.set(id, { part, textRuns: runs, container });
     if (weak) {
       const isUrl = looksLikeUrl(text);
       add(
@@ -685,19 +686,19 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
         const anchor = wAttr(el, "anchor");
         const rel = rid ? part.rels.get(rid) : undefined;
         const url = (rel?.target ?? "") + (anchor ? `#${anchor}` : "");
-        addLink(part, el, url, textRunsIn(el), findAll(el, "w", "drawing").length > 0);
+        addLink(part, el, url, textRunsIn(el), findAll(el, "w", "drawing").length > 0, el);
         return "skip";
       }
       if (is(el, "w", "fldSimple")) {
         const url = parseHyperlinkInstr(wAttr(el, "instr") ?? "");
         if (url !== null) {
-          addLink(part, el, url, textRunsIn(el), findAll(el, "w", "drawing").length > 0);
+          addLink(part, el, url, textRunsIn(el), findAll(el, "w", "drawing").length > 0, el);
           return "skip";
         }
       }
       if (is(el, "w", "p")) {
         for (const f of complexHyperlinks(el)) {
-          addLink(part, el, f.url, f.runs, f.runs.some((r) => findAll(r, "w", "drawing").length > 0));
+          addLink(part, el, f.url, f.runs, f.runs.some((r) => findAll(r, "w", "drawing").length > 0), null);
         }
       }
     });
@@ -746,8 +747,9 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
   const candidateOf = new Map<Para, string>();
   for (const h of heads) {
     if (h.p.isTitle && h.p.level === 0) continue;
-    const sug = Math.max(1, Math.min(3, suggested.get(h.p)!));
-    if (!h.fake && h.p.level > 3 && sug === h.p.level) continue;
+    const raw = suggested.get(h.p)!;
+    if (!h.fake && h.p.level > 3 && raw === h.p.level) continue; // fine as is; plans only go to level 3
+    const sug = Math.max(1, Math.min(3, raw));
     const id = `h-${headingCandidates.length + 1}`;
     headingCandidates.push({ id, text: snippet(h.p.text, 120), currentLevel: h.fake ? 0 : h.p.level, suggestedLevel: sug });
     refs.headings.set(id, { p: h.p.el, currentLevel: h.fake ? 0 : h.p.level });
@@ -901,7 +903,7 @@ export async function analyze(pkg: Pkg, fileName: string): Promise<Analysis> {
         rule: "contrast",
         severity: "error",
         title: "Text colour is too faint to read easily",
-        detail: `Text in ${describe(fg)} on ${describe(bg) === "white" ? "a white" : `a ${describe(bg)}`} background has a contrast of ${g.ratio.toFixed(1)}:1; it needs at least ${required}:1 for people with low vision.${n > 1 ? ` Found in ${plural(n, "paragraph")}.` : ""} We can darken it for you.`,
+        detail: `Text in ${describe(fg)} on ${describe(bg) === "white" ? "a white" : `a ${describe(bg)}`} background has a contrast of ${(Math.floor(g.ratio * 10) / 10).toFixed(1)}:1; it needs at least ${required}:1 for people with low vision.${n > 1 ? ` Found in ${plural(n, "paragraph")}.` : ""} We can adjust the colour for you.`,
         where: whereP(g.first),
         fix: "auto",
       },
